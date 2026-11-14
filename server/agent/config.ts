@@ -262,6 +262,13 @@ export function userServerAllowedToolNames(userServers: Record<string, McpServer
 
 export interface CliArgsParams {
   systemPrompt: string;
+  // When set, the prompt is passed via `--system-prompt-file <path>`
+  // instead of inline `--system-prompt <text>`. Windows caps the
+  // whole CreateProcess command line at ~32,767 chars; a large
+  // memory index pushed the inline prompt past that limit and every
+  // spawn failed with ENAMETOOLONG (2026-09-06). The file must exist
+  // on the CLI's filesystem, so callers use it only for host spawns.
+  systemPromptFile?: string;
   activePlugins: string[];
   claudeSessionId?: string;
   mcpConfigPath?: string;
@@ -274,7 +281,7 @@ export interface CliArgsParams {
 }
 
 export function buildCliArgs(params: CliArgsParams): string[] {
-  const { systemPrompt, activePlugins, claudeSessionId, mcpConfigPath, extraAllowedTools = [], effortLevel } = params;
+  const { systemPrompt, systemPromptFile, activePlugins, claudeSessionId, mcpConfigPath, extraAllowedTools = [], effortLevel } = params;
 
   const mcpToolNames = activePlugins.map((pluginName) => `mcp__mulmoclaude__${pluginName}`);
   // DEBUG: also pass the wildcard form `mcp__mulmoclaude` so Claude
@@ -299,8 +306,7 @@ export function buildCliArgs(params: CliArgsParams): string[] {
     "stream-json",
     "--include-partial-messages",
     "--verbose",
-    "--system-prompt",
-    systemPrompt,
+    ...(systemPromptFile ? ["--system-prompt-file", systemPromptFile] : ["--system-prompt", systemPrompt]),
     "--allowedTools",
     allowedTools.join(","),
     "-p",

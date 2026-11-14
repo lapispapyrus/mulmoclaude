@@ -10,6 +10,9 @@
 // unchanged.
 
 import { spawn, type ChildProcessByStdio } from "child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
 import type { Readable, Writable } from "stream";
 import { buildCliArgs, buildDockerSpawnArgs, buildUserMessageLine } from "../config.js";
 import { claudeBinPath } from "../../utils/claudeBin.js";
@@ -149,9 +152,33 @@ async function* readAgentEvents(proc: ClaudeProc): AsyncGenerator<AgentEvent> {
   }
 }
 
+// Host spawns hand the system prompt to the CLI through a temp file
+// (`--system-prompt-file`) rather than inline argv: on Windows the
+// whole command line is capped at ~32,767 chars and the inline form
+// failed with ENAMETOOLONG once the memory index grew (2026-09-06).
+// Docker spawns keep the inline form — the container can't see a
+// host temp file. Returns null when no file was written.
+function writeSystemPromptFile(useDocker: boolean, systemPrompt: string): { dir: string; file: string } | null {
+  if (useDocker) return null;
+  const dir = mkdtempSync(join(tmpdir(), "mulmoclaude-sysprompt-"));
+  const file = join(dir, "system-prompt.txt");
+  writeFileSync(file, systemPrompt, "utf-8");
+  return { dir, file };
+}
+
 async function* runClaudeAgent(input: AgentInput): AsyncGenerator<AgentEvent> {
+  const promptFile = writeSystemPromptFile(input.useDocker, input.systemPrompt);
+  try {
+    yield* runClaudeAgentWithArgs(input, promptFile?.file);
+  } finally {
+    if (promptFile) rmSync(promptFile.dir, { recursive: true, force: true });
+  }
+}
+
+async function* runClaudeAgentWithArgs(input: AgentInput, systemPromptFile: string | undefined): AsyncGenerator<AgentEvent> {
   const cliArgs = buildCliArgs({
     systemPrompt: input.systemPrompt,
+    systemPromptFile,
     activePlugins: input.activePlugins,
     claudeSessionId: input.sessionToken,
     mcpConfigPath: input.mcpConfigPath,

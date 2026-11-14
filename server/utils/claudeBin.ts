@@ -29,13 +29,7 @@ import { execSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import path from "node:path";
 
-const CLAUDE_EXE_REL = path.join(
-  "node_modules",
-  "@anthropic-ai",
-  "claude-code",
-  "bin",
-  "claude.exe",
-);
+const CLAUDE_EXE_REL = path.join("node_modules", "@anthropic-ai", "claude-code", "bin", "claude.exe");
 
 let memoised: string | null = null;
 
