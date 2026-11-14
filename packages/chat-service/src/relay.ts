@@ -8,9 +8,11 @@
 // host.
 
 import { EVENT_TYPES } from "@mulmobridge/protocol";
-import type { ChatStateStore } from "./chat-state.js";
+import type { ChatStateStore, TransportChatState } from "./chat-state.js";
 import type { CommandHandler } from "./commands.js";
-import type { Attachment, Logger, OnSessionEventFn, Role, StartChatFn } from "./types.js";
+import type { Attachment, Logger, OnSessionEventFn, Role, StartChatFn, StartChatResult } from "./types.js";
+
+type BridgeOptions = Readonly<Record<string, string | number | boolean>>;
 
 // ── Types ────────────────────────────────────────────────────
 
@@ -24,7 +26,7 @@ export interface RelayParams {
    *  Forwarded to the host app's startChat callback as
    *  `bridgeOptions`. Empty when the bridge didn't send any.
    *  See plans/done/feat-bridge-options-passthrough.md. */
-  bridgeOptions?: Readonly<Record<string, string | number | boolean>>;
+  bridgeOptions?: BridgeOptions;
   /** Called for each text chunk as the agent generates it. Used by
    *  the socket transport to stream text to the bridge in real time
    *  (Phase C of #268). */
@@ -43,16 +45,131 @@ export interface RelayDeps {
   getRole: (roleId: string) => Role;
   defaultRoleId: string;
   logger: Logger;
+  /** How often a held busy-session batch retries startChat. Tests
+   *  shorten it; production uses BUSY_POLL_MS. */
+  busyPollMs?: number;
 }
 
 // ── Constants ────────────────────────────────────────────────
 
-const REPLY_TIMEOUT_MS = 5 * 60 * 1000;
+// 2026-11-05: 5 -> 15 min. Replies finished after this are lost. The bridge client's own timeout must stay longer.
+const REPLY_TIMEOUT_MS = 15 * 60 * 1000;
+
+// Messages that arrive while the session is busy (startChat → 409) are
+// held and sent together as ONE turn when the running turn ends, instead
+// of being rejected (2026-11-07). The last held message gets the reply;
+// the earlier ones get BUSY_MERGED_NOTE. The bridge client's own timeout
+// must exceed BUSY_MAX_WAIT_MS + REPLY_TIMEOUT_MS.
+const BUSY_POLL_MS = 3 * 1000;
+const BUSY_MAX_WAIT_MS = 10 * 60 * 1000;
+const BUSY_MERGED_NOTE = "（続けて届いたメッセージと合わせて、次の返信でまとめて答えます）";
+const BUSY_GAVE_UP = "前の処理が長引いたため、このメッセージは秘書に渡せませんでした。もう一度送ってください。";
+
+interface HeldMessage {
+  text: string;
+  attachments?: Attachment[];
+  bridgeOptions?: BridgeOptions;
+  onChunk?: (text: string) => void;
+  resolve: (result: RelayResult) => void;
+}
+
+interface HeldBatch {
+  transportId: string;
+  chatState: TransportChatState;
+  items: HeldMessage[];
+  startedAt: number;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const isBusy = (result: StartChatResult) => result.kind === "error" && result.status === 409;
 
 // ── Factory ──────────────────────────────────────────────────
 
 export function createRelay(deps: RelayDeps): RelayFn {
   const { store, handleCommand, startChat, onSessionEvent, getRole, defaultRoleId, logger } = deps;
+  const busyPollMs = deps.busyPollMs ?? BUSY_POLL_MS;
+  const heldBatches = new Map<string, HeldBatch>();
+
+  // Collect the agent's reply for a started (or failed) turn.
+  async function finishTurn(
+    result: StartChatResult,
+    transportId: string,
+    chatState: TransportChatState,
+    onChunk?: (text: string) => void,
+  ): Promise<RelayResult> {
+    if (result.kind === "error") {
+      logger.error("chat-service", "startChat failed", { transportId, externalChatId: chatState.externalChatId, error: result.error });
+      return { kind: "error", status: result.status ?? 500, message: `Error: ${result.error}` };
+    }
+    try {
+      const reply = await collectAgentReply(onSessionEvent, chatState.sessionId, onChunk);
+      await store.setChatState(transportId, { ...chatState, updatedAt: new Date().toISOString() });
+      return { kind: "ok", reply };
+    } catch (err) {
+      logger.error("chat-service", "reply collection failed", { transportId, externalChatId: chatState.externalChatId, error: String(err) });
+      return { kind: "error", status: 500, message: "Error: failed to collect agent reply" };
+    }
+  }
+
+  function holdMessage(transportId: string, chatState: TransportChatState, message: Omit<HeldMessage, "resolve">): Promise<RelayResult> {
+    return new Promise((resolve) => {
+      let batch = heldBatches.get(chatState.sessionId);
+      if (!batch) {
+        batch = { transportId, chatState, items: [], startedAt: Date.now() };
+        heldBatches.set(chatState.sessionId, batch);
+        void drainHeld(chatState.sessionId);
+      }
+      batch.items.push({ ...message, resolve });
+      logger.info("chat-service", "message held while session busy", { transportId, sessionId: chatState.sessionId, held: batch.items.length });
+    });
+  }
+
+  function startMerged(batch: HeldBatch, count: number): Promise<StartChatResult> {
+    const items = batch.items.slice(0, count);
+    const attachments = items.flatMap((item) => item.attachments ?? []);
+    return startChat({
+      message: items.map((item) => item.text).join("\n\n"),
+      roleId: batch.chatState.roleId,
+      chatSessionId: batch.chatState.sessionId,
+      attachments: attachments.length > 0 ? attachments : undefined,
+      origin: "bridge",
+      bridgeOptions: items[items.length - 1].bridgeOptions,
+    });
+  }
+
+  // Retry until the session is free, then send everything held so far
+  // as one message. Messages held after the snapshot form the next batch.
+  async function drainHeld(sessionId: string): Promise<void> {
+    for (;;) {
+      await sleep(busyPollMs);
+      const batch = heldBatches.get(sessionId);
+      if (!batch) return;
+      const count = batch.items.length;
+      const result = await startMerged(batch, count);
+      if (!isBusy(result)) return deliverMerged(sessionId, batch, count, result);
+      if (Date.now() - batch.startedAt > BUSY_MAX_WAIT_MS) return giveUpHeld(sessionId, batch);
+    }
+  }
+
+  async function deliverMerged(sessionId: string, batch: HeldBatch, count: number, result: StartChatResult): Promise<void> {
+    const taken = batch.items.splice(0, count);
+    if (batch.items.length > 0) {
+      batch.startedAt = Date.now();
+      void drainHeld(sessionId);
+    } else {
+      heldBatches.delete(sessionId);
+    }
+    logger.info("chat-service", "held messages sent as one turn", { sessionId, merged: taken.length });
+    const last = taken[taken.length - 1];
+    taken.slice(0, -1).forEach((item) => item.resolve({ kind: "ok", reply: BUSY_MERGED_NOTE }));
+    last.resolve(await finishTurn(result, batch.transportId, batch.chatState, last.onChunk));
+  }
+
+  function giveUpHeld(sessionId: string, batch: HeldBatch): void {
+    heldBatches.delete(sessionId);
+    logger.warn("chat-service", "held messages dropped after max wait", { sessionId, dropped: batch.items.length });
+    batch.items.forEach((item) => item.resolve({ kind: "ok", reply: BUSY_GAVE_UP }));
+  }
 
   return async function relayMessage(params: RelayParams): Promise<RelayResult> {
     const { transportId, externalChatId, attachments, bridgeOptions } = params;
@@ -96,6 +213,12 @@ export function createRelay(deps: RelayDeps): RelayFn {
       text = commandResult.forwardAs;
     }
 
+    // Keep arrival order: while a batch is held, newer messages join it
+    // rather than racing it to startChat.
+    if (heldBatches.has(chatState.sessionId)) {
+      return holdMessage(transportId, chatState, { text, attachments, bridgeOptions, onChunk: params.onChunk });
+    }
+
     const result = await startChat({
       message: text,
       roleId: chatState.roleId,
@@ -107,49 +230,10 @@ export function createRelay(deps: RelayDeps): RelayFn {
       bridgeOptions,
     });
 
-    if (result.kind === "error") {
-      const status = result.status ?? 500;
-      if (status === 409) {
-        // Session busy — tell the bridge to retry. Keep the HTTP
-        // response shape the old handler returned (status 409 on
-        // the HTTP side, "ok" reply text on the socket side — both
-        // layers decide how to serialise).
-        return {
-          kind: "ok",
-          reply: "A previous message is still being processed. Please wait.",
-        };
-      }
-      logger.error("chat-service", "startChat failed", {
-        transportId,
-        externalChatId,
-        error: result.error,
-      });
-      return {
-        kind: "error",
-        status,
-        message: `Error: ${result.error}`,
-      };
+    if (isBusy(result)) {
+      return holdMessage(transportId, chatState, { text, attachments, bridgeOptions, onChunk: params.onChunk });
     }
-
-    try {
-      const reply = await collectAgentReply(onSessionEvent, chatState.sessionId, params.onChunk);
-      await store.setChatState(transportId, {
-        ...chatState,
-        updatedAt: new Date().toISOString(),
-      });
-      return { kind: "ok", reply };
-    } catch (err) {
-      logger.error("chat-service", "reply collection failed", {
-        transportId,
-        externalChatId,
-        error: String(err),
-      });
-      return {
-        kind: "error",
-        status: 500,
-        message: "Error: failed to collect agent reply",
-      };
-    }
+    return finishTurn(result, transportId, chatState, params.onChunk);
   };
 }
 
@@ -161,7 +245,7 @@ export function createRelay(deps: RelayDeps): RelayFn {
 // default on absence / unknown id (with a warn log so an env-var
 // typo is traceable). Exported for direct unit testing.
 export function resolveDefaultRole(
-  bridgeOptions: Readonly<Record<string, string | number | boolean>> | undefined,
+  bridgeOptions: BridgeOptions | undefined,
   getRole: (roleId: string) => Role,
   fallbackRoleId: string,
   logger: Logger,
