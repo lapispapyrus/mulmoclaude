@@ -111,6 +111,13 @@ function filterAssistantBlocks(blockEvents: AgentEvent[], deltaStreamed: boolean
   return deltaStreamed ? blockEvents.filter((agentEvent) => agentEvent.type !== EVENT_TYPES.text) : blockEvents;
 }
 
+// `user` events exist to carry tool results back. The CLI also uses them for
+// synthetic text such as the auto-compaction summary, which must not surface
+// as an assistant reply, so text blocks are dropped here.
+function filterUserBlocks(blockEvents: AgentEvent[]): AgentEvent[] {
+  return blockEvents.filter((agentEvent) => agentEvent.type !== EVENT_TYPES.text);
+}
+
 // Stateful parser that deduplicates text across the three stages
 // Claude CLI emits: stream_event deltas → assistant content blocks
 // → result full text. Uses two flags:
@@ -170,7 +177,7 @@ export function createStreamParser(): {
       }
       return [{ type: EVENT_TYPES.status, message: "Thinking..." }, ...filtered];
     }
-    return blockEvents;
+    return filterUserBlocks(blockEvents);
   }
 
   return { parse };
@@ -200,5 +207,5 @@ export function parseStreamEvent(event: RawStreamEvent): AgentEvent[] {
   if (event.type === "assistant") {
     return [{ type: EVENT_TYPES.status, message: "Thinking..." }, ...blockEvents];
   }
-  return blockEvents;
+  return filterUserBlocks(blockEvents);
 }

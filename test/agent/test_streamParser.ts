@@ -1,6 +1,6 @@
 import { describe, it } from "node:test";
 import assert from "node:assert/strict";
-import { createStreamParser, blockToEvent, type RawStreamEvent } from "../../server/agent/stream.ts";
+import { createStreamParser, parseStreamEvent, blockToEvent, type RawStreamEvent } from "../../server/agent/stream.ts";
 import { EVENT_TYPES } from "../../src/types/events.ts";
 
 describe("blockToEvent", () => {
@@ -167,5 +167,33 @@ describe("createStreamParser — ignores non-text stream_events", () => {
       event: { type: "content_block_start" },
     } as RawStreamEvent);
     assert.equal(events.length, 0);
+  });
+});
+
+describe("user-event synthetic text (auto-compaction summary)", () => {
+  const compactSummary = {
+    type: "user",
+    message: { content: [{ type: "text", text: "This session is being continued from a previous conversation" }] },
+  };
+
+  it("createStreamParser does not surface it as reply text", () => {
+    const { parse } = createStreamParser();
+    assert.deepEqual(parse(compactSummary), []);
+  });
+
+  it("parseStreamEvent does not surface it as reply text", () => {
+    assert.deepEqual(parseStreamEvent(compactSummary), []);
+  });
+
+  it("does not stop the following result text from being emitted", () => {
+    const { parse } = createStreamParser();
+    parse(compactSummary);
+    assert.deepEqual(parse({ type: "result", result: "real reply" }), [{ type: "text", message: "real reply" }]);
+  });
+
+  it("still passes tool results through", () => {
+    const { parse } = createStreamParser();
+    const events = parse({ type: "user", message: { content: [{ type: "tool_result", tool_use_id: "toolu_1", content: "ok" }] } });
+    assert.deepEqual(events, [{ type: "tool_call_result", toolUseId: "toolu_1", content: "ok" }]);
   });
 });
