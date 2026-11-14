@@ -1,6 +1,7 @@
 import { basename, dirname, join } from "path";
 import { homedir, tmpdir } from "os";
 import { createRequire } from "node:module";
+import { existsSync } from "node:fs";
 import type { Role } from "../../src/config/roles.js";
 import { mcpTools, isMcpToolEnabled } from "./mcp-tools/index.js";
 import { getActiveToolDescriptors } from "./activeTools.js";
@@ -179,8 +180,14 @@ function resolveProjectRoot(): string {
 function buildMulmoclaudeServer(params: { chatSessionId: string; port: number; activePlugins: string[]; useDocker: boolean }): object {
   const { chatSessionId, port, activePlugins, useDocker } = params;
   const projectRoot = resolveProjectRoot();
-  const command = useDocker ? "tsx" : join(projectRoot, "node_modules/.bin/tsx");
-  const mcpServerPath = useDocker ? "/app/server/agent/mcp-server.ts" : join(projectRoot, "server/agent/mcp-server.ts");
+  // Local patch (2026-11-14): when start-mulmoclaude.sh has pre-bundled the
+  // MCP server, run it with plain node. Transpiling ~100 files through tsx
+  // on every spawn sometimes exceeded MCP_TIMEOUT, the CLI dropped the
+  // server and the run died on "handlePermission not found".
+  const bundlePath = join(projectRoot, "server/agent/mcp-server.bundle.mjs");
+  const useBundle = !useDocker && existsSync(bundlePath);
+  const command = useDocker ? "tsx" : useBundle ? process.execPath : join(projectRoot, "node_modules/.bin/tsx");
+  const mcpServerPath = useDocker ? "/app/server/agent/mcp-server.ts" : useBundle ? bundlePath : join(projectRoot, "server/agent/mcp-server.ts");
 
   const dockerEnv = useDocker
     ? {
